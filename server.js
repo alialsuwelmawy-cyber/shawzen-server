@@ -38,6 +38,75 @@ const WEAPONS = ['shotgun', 'pistol', 'ak47', 'bazooka', 'cannon'];
 const SKINS = ['classic', 'gold', 'crimson', 'carbon', 'sumerian', 'egyptian'];
 const BOT_NAMES = ['Bot_Alpha', 'Bot_Sniper', 'Bot_Shadow', 'Bot_Viper', 'Bot_Ghost'];
 const BOT_AVATARS = ['🤖', '🦾', '👾', '🎭', '💀'];
+const ALLOWED_MAX_HEARTS = [5, 7, 9];
+const SURVIVAL_ITEMS = new Set(['smoke', 'pillow', 'shield']);
+
+function sanitizeMaxHearts(val) {
+  const n = Number(val);
+  return ALLOWED_MAX_HEARTS.includes(n) ? n : MAX_HEARTS;
+}
+
+function generateStealthShells(aliveCount, round) {
+  const baseTotal = Math.min(8, Math.max(4, aliveCount + 2 + (Math.random() < 0.45 ? 1 : 0)));
+  let liveRatio;
+  if (round === 1) {
+    // Mostly blank-leaning early on, with a ~18% chance of a spicier draw so it's never predictable
+    liveRatio = Math.random() < 0.18
+      ? (0.48 + Math.random() * 0.08)
+      : (0.28 + Math.random() * 0.15);
+  } else if (round === 2) {
+    liveRatio = 0.34 + Math.random() * 0.17;
+  } else {
+    liveRatio = Math.min(0.66, 0.42 + (round - 3) * 0.03 + Math.random() * 0.18);
+  }
+
+  let liveCount = Math.round(baseTotal * liveRatio);
+  liveCount = Math.max(1, Math.min(baseTotal - 1, liveCount));
+  const blankCount = Math.max(1, baseTotal - liveCount);
+
+  const shells = [];
+  for (let i = 0; i < liveCount; i++) shells.push('live');
+  for (let i = 0; i < blankCount; i++) shells.push('blank');
+  for (let i = shells.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [shells[i], shells[j]] = [shells[j], shells[i]];
+  }
+  return { shells, liveCount, blankCount };
+}
+
+function pickWeightedItem(player, round, maxHearts) {
+  const weights = {};
+  for (const key of ITEM_KEYS) {
+    weights[key] = 1.0;
+  }
+
+  // Subtle Saw suppression in early rounds (never 0% deterministic, just statistically rare in R1)
+  if (round === 1) {
+    weights.saw = 0.14;
+  } else if (round === 2) {
+    weights.saw = 0.60;
+  }
+
+  // Opaque, probabilistic comeback bias when player is critically low on HP
+  const lowHpThreshold = maxHearts >= 7 ? 2 : 1;
+  const heldSurvivalCount = (player.items || []).filter((k) => SURVIVAL_ITEMS.has(k)).length;
+  if (player.hearts > 0 && player.hearts <= lowHpThreshold && heldSurvivalCount < 2 && Math.random() < 0.65) {
+    weights.smoke = 2.4;
+    weights.pillow = 2.2;
+    weights.shield = 1.6;
+    weights.drink = 1.4;
+    weights.glass = 1.3;
+  }
+
+  let totalWeight = 0;
+  for (const key of ITEM_KEYS) totalWeight += weights[key];
+  let roll = Math.random() * totalWeight;
+  for (const key of ITEM_KEYS) {
+    roll -= weights[key];
+    if (roll <= 0) return key;
+  }
+  return ITEM_KEYS[Math.floor(Math.random() * ITEM_KEYS.length)];
+}
 
 const rooms = new Map();
 const onlineUsers = new Map(); // uid -> { socketId, uid, friendId, name, avatar }
@@ -98,8 +167,8 @@ function createBotEntry(room) {
     name: BOT_NAMES[botIndex % BOT_NAMES.length],
     avatar: BOT_AVATARS[botIndex % BOT_AVATARS.length],
     isBot: true,
-    hearts: MAX_HEARTS,
-    maxHp: MAX_HEARTS,
+    hearts: room.maxHearts || MAX_HEARTS,
+    maxHp: room.maxHearts || MAX_HEARTS,
     items: [],
     cuffed: false,
     hasShield: false,
@@ -119,6 +188,7 @@ function buildLobbyPayload(room) {
     started: room.started,
     turnDuration: room.turnDuration,
     maxPlayers: room.maxPlayers,
+    maxHearts: room.maxHearts || MAX_HEARTS,
     players: room.players.map((p) => ({
       id: p.id,
       token: p.token,
@@ -164,7 +234,7 @@ function broadcastGameState(room, logMsg = null, highlight = 'neutral', roundRev
         avatar: p.avatar,
         isBot: p.isBot,
         hp: p.hearts,
-        maxHp: MAX_HEARTS,
+        maxHp: room.maxHearts || MAX_HEARTS,
         eliminated: p.hearts <= 0,
         cuffed: p.cuffed,
         hasShield: p.hasShield,
@@ -194,7 +264,7 @@ function broadcastGameState(room, logMsg = null, highlight = 'neutral', roundRev
       hostId: room.hostId,
       started: room.started,
       round: room.round,
-      maxHp: MAX_HEARTS,
+      maxHp: room.maxHearts || MAX_HEARTS,
       turnIndex: room.turnIndex,
       currentTurnPlayerId,
       remainingShells: room.chamber.length,
@@ -217,16 +287,8 @@ function startNewRound(room, isFirstRound = false) {
   room.timerLeft = room.turnDuration;
 
   const alivePlayers = room.players.filter((p) => p.hearts > 0);
-  const liveCount = Math.min(5, Math.max(1, Math.floor(alivePlayers.length * 0.7) + Math.floor(room.round / 2)));
-  const blankCount = Math.min(5, Math.max(2, alivePlayers.length + (room.round % 2)));
-
-  const shells = [];
-  for (let i = 0; i < liveCount; i++) shells.push('live');
-  for (let i = 0; i < blankCount; i++) shells.push('blank');
-  for (let i = shells.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [shells[i], shells[j]] = [shells[j], shells[i]];
-  }
+  const roomMaxHp = room.maxHearts || MAX_HEARTS;
+  const { shells, liveCount, blankCount } = generateStealthShells(alivePlayers.length, room.round);
 
   room.chamber = shells;
   room.sawed = false;
@@ -234,10 +296,12 @@ function startNewRound(room, isFirstRound = false) {
     p.cuffed = false;
   });
 
+  // Naturally vary between 3 items (~72%) and 2 items (~28%) per round
+  const itemsThisRound = Math.random() < 0.72 ? 3 : 2;
   alivePlayers.forEach((p) => {
-    for (let k = 0; k < 2; k++) {
+    for (let k = 0; k < itemsThisRound; k++) {
       if (p.items.length < MAX_SLOTS) {
-        p.items.push(ITEM_KEYS[Math.floor(Math.random() * ITEM_KEYS.length)]);
+        p.items.push(pickWeightedItem(p, room.round, roomMaxHp));
       }
     }
   });
@@ -279,8 +343,7 @@ function beginTurn(room) {
 
   if (current.cuffed) {
     current.cuffed = false;
-    broadcastGameState(room, `⛓️ ${current.name} مقيد وتخطى دوره!`, 'gold');
-    setTimeout(() => advanceTurn(room), 1000);
+    advanceTurn(room);
     return;
   }
 
@@ -341,9 +404,35 @@ function advanceTurn(room) {
     return;
   }
 
-  let nextIdx = (room.turnIndex + 1) % room.players.length;
-  while (room.players[nextIdx].hearts <= 0) {
-    nextIdx = (nextIdx + 1) % room.players.length;
+  const total = room.players.length;
+  let nextIdx = room.turnIndex;
+  let skippedMsg = '';
+  for (let step = 1; step <= total * 2; step++) {
+    const candidateIdx = (room.turnIndex + step) % total;
+    const candidate = room.players[candidateIdx];
+    if (candidate.hearts <= 0) continue;
+    if (candidate.cuffed) {
+      candidate.cuffed = false;
+      if (candidate.pillowTurns > 0) candidate.pillowTurns--;
+      if (candidate.shieldTurns > 0) {
+        candidate.shieldTurns--;
+        if (candidate.shieldTurns <= 0) {
+          candidate.shieldTurns = 0;
+          candidate.hasShield = false;
+        }
+      }
+      skippedMsg = `⛓️ ${candidate.name} مقيد وتخطى دوره مباشرة!`;
+      io.to(room.code).emit('action_event', {
+        type: 'item',
+        isOpponentItem: true,
+        ejectedShell: null,
+        message: skippedMsg,
+        highlight: 'gold'
+      });
+      continue;
+    }
+    nextIdx = candidateIdx;
+    break;
   }
   room.turnIndex = nextIdx;
 
@@ -452,15 +541,18 @@ function executeBotTurn(room, bot) {
     bot.items.splice(shieldIdx, 1);
     bot.hasShield = true;
     bot.shieldTurns = 3;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: `🛡️ ${bot.name} فعّل الدرع (3 أدوار)!`, highlight: 'safe' });
     broadcastGameState(room, `🛡️ ${bot.name} فعّل الدرع (3 أدوار)!`, 'safe');
     room.botTimeout = setTimeout(() => executeBotTurn(room, bot), 600);
     return;
   }
 
   const smokeIdx = bot.items.indexOf('smoke');
-  if (smokeIdx !== -1 && bot.hearts < MAX_HEARTS) {
+  const botMaxHp = room.maxHearts || MAX_HEARTS;
+  if (smokeIdx !== -1 && bot.hearts < botMaxHp) {
     bot.items.splice(smokeIdx, 1);
-    bot.hearts = Math.min(MAX_HEARTS, bot.hearts + 1);
+    bot.hearts = Math.min(botMaxHp, bot.hearts + 1);
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: `💊 ${bot.name} تناول البراسيتول واستعاد +1 قلب!`, highlight: 'gold' });
     broadcastGameState(room, `💊 ${bot.name} تناول البراسيتول واستعاد +1 قلب!`, 'gold');
     room.botTimeout = setTimeout(() => executeBotTurn(room, bot), 600);
     return;
@@ -470,6 +562,7 @@ function executeBotTurn(room, bot) {
   if (sawIdx !== -1 && !room.sawed && liveLeft >= blankLeft) {
     bot.items.splice(sawIdx, 1);
     room.sawed = true;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: `🪚 ${bot.name} قص الفوهة بالمنشار (ضرر x2)!`, highlight: 'danger' });
     broadcastGameState(room, `🪚 ${bot.name} قص الفوهة بالمنشار (ضرر x2)!`, 'danger');
     room.botTimeout = setTimeout(() => executeBotTurn(room, bot), 600);
     return;
@@ -598,6 +691,7 @@ io.on('connection', (socket) => {
     const code = requestedCode && !rooms.has(requestedCode) ? requestedCode : generateRoomCode();
     const maxPlayers = Math.min(6, Math.max(2, Number(payload.maxPlayers) || 6));
     const turnDuration = [30, 45, 60].includes(Number(payload.turnDuration)) ? Number(payload.turnDuration) : 30;
+    const maxHearts = sanitizeMaxHearts(payload.maxHearts);
 
     const hostPlayer = {
       id: socket.id,
@@ -606,8 +700,8 @@ io.on('connection', (socket) => {
       name: (payload.name || payload.playerName || 'المضيف').toString().trim().slice(0, 14),
       avatar: (payload.avatar || '😎').toString().trim().slice(0, 4),
       isBot: false,
-      hearts: MAX_HEARTS,
-      maxHp: MAX_HEARTS,
+      hearts: maxHearts,
+      maxHp: maxHearts,
       items: [],
       cuffed: false,
       hasShield: false,
@@ -636,6 +730,7 @@ io.on('connection', (socket) => {
       hostToken: playerToken,
       started: false,
       maxPlayers,
+      maxHearts,
       turnDuration,
       timerLeft: turnDuration,
       round: 1,
@@ -721,8 +816,8 @@ io.on('connection', (socket) => {
       name: (payload.name || payload.playerName || `لاعب ${room.players.length + 1}`).toString().trim().slice(0, 14),
       avatar: (payload.avatar || '🧑🏻').toString().trim().slice(0, 4),
       isBot: false,
-      hearts: MAX_HEARTS,
-      maxHp: MAX_HEARTS,
+      hearts: room.maxHearts || MAX_HEARTS,
+      maxHp: room.maxHearts || MAX_HEARTS,
       items: [],
       cuffed: false,
       hasShield: false,
@@ -768,6 +863,13 @@ io.on('connection', (socket) => {
       while (room.players.length > room.maxPlayers && room.players[room.players.length - 1].isBot) {
         room.players.pop();
       }
+    }
+    if (ALLOWED_MAX_HEARTS.includes(Number(payload.maxHearts))) {
+      room.maxHearts = Number(payload.maxHearts);
+      room.players.forEach((p) => {
+        p.hearts = room.maxHearts;
+        p.maxHp = room.maxHearts;
+      });
     }
     emitLobbyUpdate(room);
   });
@@ -833,6 +935,9 @@ io.on('connection', (socket) => {
     if ([30, 45, 60].includes(Number(payload.turnDuration))) {
       room.turnDuration = Number(payload.turnDuration);
     }
+    if (ALLOWED_MAX_HEARTS.includes(Number(payload.maxHearts))) {
+      room.maxHearts = Number(payload.maxHearts);
+    }
 
     if (room.players.length < 2) {
       const msg = 'أضف بوتاً أو انتظر لاعباً آخر لبدء المباراة (2 على الأقل).';
@@ -845,7 +950,8 @@ io.on('connection', (socket) => {
     room.round = 1;
     room.turnIndex = 0;
     room.players.forEach((p) => {
-      p.hearts = MAX_HEARTS;
+      p.hearts = room.maxHearts || MAX_HEARTS;
+      p.maxHp = room.maxHearts || MAX_HEARTS;
       p.items = [];
       p.cuffed = false;
       p.hasShield = false;
@@ -1147,9 +1253,10 @@ io.on('connection', (socket) => {
       msg = `🥤 ${actor.name} شرب الطاقة وأخرج رصاصة (${ejectedShell === 'live' ? 'حية 🔴' : 'فارغة ⚪'}).`;
       highlight = ejectedShell === 'live' ? 'danger' : 'safe';
     } else if (itemKey === 'smoke') {
-      if (actor.hearts >= MAX_HEARTS) return;
+      const rMaxHp = room.maxHearts || MAX_HEARTS;
+      if (actor.hearts >= rMaxHp) return;
       actor.items.splice(slotIndex, 1);
-      actor.hearts = Math.min(MAX_HEARTS, actor.hearts + 1);
+      actor.hearts = Math.min(rMaxHp, actor.hearts + 1);
       msg = `💊 ${actor.name} تناول البراسيتول واستعاد +1 قلب.`;
       highlight = 'gold';
     } else if (itemKey === 'flipper') {
@@ -1226,6 +1333,7 @@ io.on('connection', (socket) => {
 
     io.to(room.code).emit('action_event', {
       type: 'item',
+      actorId: actor.id,
       ejectedShell,
       message: msg,
       highlight
