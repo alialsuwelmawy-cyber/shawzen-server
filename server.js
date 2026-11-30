@@ -108,6 +108,36 @@ function pickWeightedItem(player, round, maxHearts) {
   return ITEM_KEYS[Math.floor(Math.random() * ITEM_KEYS.length)];
 }
 
+function assignBalancedTeam(room) {
+  const blueCount = room.players.filter((p) => p.team === 'blue').length;
+  const redCount = room.players.filter((p) => p.team === 'red').length;
+  return blueCount <= redCount ? 'blue' : 'red';
+}
+
+function isSameTeam(room, p1, p2) {
+  return Boolean(room && room.gameMode === '2v2' && p1 && p2 && p1.team && p2.team && p1.team === p2.team);
+}
+
+function getTeammate(room, player) {
+  if (!room || room.gameMode !== '2v2' || !player || !player.team) return null;
+  return room.players.find((p) => p.id !== player.id && p.team === player.team) || null;
+}
+
+function orderPlayersAlternatingTeams(room) {
+  if (!room || room.gameMode !== '2v2') return;
+  const blues = room.players.filter((p) => p.team === 'blue');
+  const reds = room.players.filter((p) => p.team === 'red');
+  const ordered = [];
+  const maxLen = Math.max(blues.length, reds.length);
+  for (let i = 0; i < maxLen; i++) {
+    if (blues[i]) ordered.push(blues[i]);
+    if (reds[i]) ordered.push(reds[i]);
+  }
+  if (ordered.length === room.players.length) {
+    room.players = ordered;
+  }
+}
+
 const rooms = new Map();
 const onlineUsers = new Map(); // uid -> { socketId, uid, friendId, name, avatar }
 
@@ -174,6 +204,10 @@ function createBotEntry(room) {
     hasShield: false,
     shieldTurns: 0,
     pillowTurns: 0,
+    team: assignBalancedTeam(room),
+    downed: false,
+    downedTurns: 0,
+    borrowedThisRound: false,
     weaponId: WEAPONS[Math.floor(Math.random() * WEAPONS.length)],
     skinId: SKINS[Math.floor(Math.random() * SKINS.length)]
   };
@@ -189,12 +223,14 @@ function buildLobbyPayload(room) {
     turnDuration: room.turnDuration,
     maxPlayers: room.maxPlayers,
     maxHearts: room.maxHearts || MAX_HEARTS,
+    gameMode: room.gameMode || 'ffa',
     players: room.players.map((p) => ({
       id: p.id,
       token: p.token,
       name: p.name,
       avatar: p.avatar,
       isBot: p.isBot,
+      team: p.team || 'blue',
       uid: p.uid || null,
       friendId: p.friendId || '',
       bio: p.bio || '',
@@ -227,19 +263,24 @@ function broadcastGameState(room, logMsg = null, highlight = 'neutral', roundRev
 
     const playersState = room.players.map((p) => {
       const isSelf = p.id === viewer.id;
+      const isTeammate = isSameTeam(room, p, viewer) && !isSelf;
       return {
         id: p.id,
         token: p.token,
         name: p.name,
         avatar: p.avatar,
         isBot: p.isBot,
+        team: p.team || 'blue',
         hp: p.hearts,
         maxHp: room.maxHearts || MAX_HEARTS,
-        eliminated: p.hearts <= 0,
+        eliminated: p.hearts <= 0 && !p.downed,
+        downed: Boolean(p.downed),
+        downedTurns: p.downedTurns || 0,
+        borrowedThisRound: Boolean(p.borrowedThisRound),
         cuffed: p.cuffed,
         hasShield: p.hasShield,
         shieldTurns: p.shieldTurns || 0,
-        pillowTurns: isSelf ? p.pillowTurns : 0,
+        pillowTurns: (isSelf || isTeammate) ? p.pillowTurns : 0,
         uid: p.uid || null,
         friendId: p.friendId || '',
         bio: p.bio || '',
@@ -254,7 +295,7 @@ function broadcastGameState(room, logMsg = null, highlight = 'neutral', roundRev
         voiceActive: Boolean(p.voiceActive),
         voiceMuted: Boolean(p.voiceMuted),
         itemsCount: p.items.length,
-        items: isSelf ? [...p.items] : []
+        items: (isSelf || isTeammate) ? [...p.items] : []
       };
     });
 
@@ -263,6 +304,7 @@ function broadcastGameState(room, logMsg = null, highlight = 'neutral', roundRev
       code: room.code,
       hostId: room.hostId,
       started: room.started,
+      gameMode: room.gameMode || 'ffa',
       round: room.round,
       maxHp: room.maxHearts || MAX_HEARTS,
       turnIndex: room.turnIndex,
@@ -294,6 +336,7 @@ function startNewRound(room, isFirstRound = false) {
   room.sawed = false;
   room.players.forEach((p) => {
     p.cuffed = false;
+    p.borrowedThisRound = false;
   });
 
   // Naturally vary between 3 items (~72%) and 2 items (~28%) per round
@@ -362,7 +405,7 @@ function beginTurn(room) {
     if (room.timerLeft <= 0) {
       clearInterval(room.timerInterval);
       if (!current.isBot) {
-        const aliveOpps = room.players.filter((p) => p.id !== current.id && p.hearts > 0);
+        const aliveOpps = room.players.filter((p) => p.id !== current.id && p.hearts > 0 && !isSameTeam(room, p, current));
         if (aliveOpps.length > 0) {
           performShot(room, current.id, aliveOpps[0].id, false, '⌛ انتهى وقت دورك! تم الإطلاق تلقائياً.');
         }
@@ -376,22 +419,46 @@ function beginTurn(room) {
   }
 }
 
-function advanceTurn(room) {
+function checkMatchEndCondition(room) {
   const alivePlayers = room.players.filter((p) => p.hearts > 0);
+  if (room.gameMode === '2v2') {
+    const blueAlive = alivePlayers.some((p) => p.team === 'blue');
+    const redAlive = alivePlayers.some((p) => p.team === 'red');
+    if (blueAlive && redAlive) return null;
+    const winTeam = blueAlive ? 'blue' : (redAlive ? 'red' : null);
+    return {
+      winTeam,
+      winnerName: winTeam === 'blue' ? 'الفريق الأزرق 🔵' : (winTeam === 'red' ? 'الفريق الأحمر 🔴' : 'لا أحد')
+    };
+  }
   if (alivePlayers.length <= 1) {
+    const winner = alivePlayers[0] || null;
+    return {
+      winnerId: winner ? winner.id : null,
+      winnerName: winner ? winner.name : 'لا أحد'
+    };
+  }
+  return null;
+}
+
+function advanceTurn(room) {
+  const endResult = checkMatchEndCondition(room);
+  if (endResult) {
     clearInterval(room.timerInterval);
     clearTimeout(room.botTimeout);
     clearTimeout(room.roundRevealTimeout);
     room.started = false;
-    const winner = alivePlayers[0] || null;
     telemetryStats.totalMatchesEnded += 1;
     const humanCount = room.players.filter((x) => !x.isBot).length;
     room.players.forEach((p) => {
       if (!p.isBot && p.socketId) {
-        const isWinner = Boolean(winner && winner.id === p.id);
+        const isWinner = room.gameMode === '2v2'
+          ? Boolean(endResult.winTeam && p.team === endResult.winTeam)
+          : Boolean(endResult.winnerId && endResult.winnerId === p.id);
         io.to(p.socketId).emit('match_ended', {
-          winnerId: winner ? winner.id : null,
-          winnerName: winner ? winner.name : 'لا أحد',
+          winnerId: endResult.winnerId || null,
+          winTeam: endResult.winTeam || null,
+          winnerName: endResult.winnerName,
           won: isWinner,
           itemsUsed: p.itemsUsedInMatch || 0,
           clutchSurvived: Boolean(p.clutchSurvived || (isWinner && p.hearts === 1)),
@@ -410,7 +477,15 @@ function advanceTurn(room) {
   for (let step = 1; step <= total * 2; step++) {
     const candidateIdx = (room.turnIndex + step) % total;
     const candidate = room.players[candidateIdx];
-    if (candidate.hearts <= 0) continue;
+    if (candidate.hearts <= 0) {
+      if (candidate.downed) {
+        candidate.downedTurns = Math.max(0, (candidate.downedTurns || 0) - 1);
+        if (candidate.downedTurns <= 0) {
+          candidate.downed = false;
+        }
+      }
+      continue;
+    }
     if (candidate.cuffed) {
       candidate.cuffed = false;
       if (candidate.pillowTurns > 0) candidate.pillowTurns--;
@@ -473,7 +548,19 @@ function performShot(room, shooterId, targetId, selfShot = false, prefixLog = ''
       highlight = 'safe';
     } else {
       target.hearts = Math.max(0, target.hearts - damage);
-      const elimText = target.hearts === 0 ? ` (تم إقصاء ${target.name} 💀)` : '';
+      let elimText = '';
+      if (target.hearts === 0) {
+        const mate = getTeammate(room, target);
+        if (room.gameMode === '2v2' && mate && mate.hearts > 0) {
+          target.downed = true;
+          target.downedTurns = 2;
+          elimText = ` (سقط ${target.name} — يمكن إنعاشه بالبراسيتول 💊!)`;
+        } else {
+          target.downed = false;
+          target.downedTurns = 0;
+          elimText = ` (تم إقصاء ${target.name} 💀)`;
+        }
+      }
       logMessage = `${prefixLog ? prefixLog + ' ' : ''}💥 طلق حي! ${shooter.name} أصاب ${target.name} (-${damage} ❤️)${elimText}`.trim();
       highlight = 'danger';
     }
@@ -503,8 +590,7 @@ function performShot(room, shooterId, targetId, selfShot = false, prefixLog = ''
   broadcastGameState(room, logMessage, highlight);
 
   setTimeout(() => {
-    const alivePlayersAfter = room.players.filter((p) => p.hearts > 0);
-    if (alivePlayersAfter.length <= 1) {
+    if (checkMatchEndCondition(room)) {
       advanceTurn(room);
       return;
     }
@@ -525,52 +611,232 @@ function performShot(room, shooterId, targetId, selfShot = false, prefixLog = ''
   }, 1150);
 }
 
-function executeBotTurn(room, bot) {
-  if (!room.started) return;
-  const aliveTargets = room.players.filter((p) => p.id !== bot.id && p.hearts > 0);
+function botConsumeTargetShield(room, bot, victim, itemName) {
+  if (!victim.hasShield) return false;
+  victim.hasShield = false;
+  victim.shieldTurns = 0;
+  const msg = `🛡️ درع ${victim.name} تصدّى لـ (${itemName}) من ${bot.name} وتحطّم الدرع!`;
+  room.lastDecisiveEvent = msg;
+  io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'safe' });
+  broadcastGameState(room, msg, 'safe');
+  return true;
+}
+
+function executeBotTurn(room, bot, knownNextShell = null) {
+  if (!room.started || !bot || bot.hearts <= 0) return;
+  const aliveTargets = room.players.filter((p) => p.id !== bot.id && p.hearts > 0 && !isSameTeam(room, p, bot));
+  const botMate = getTeammate(room, bot);
   if (aliveTargets.length === 0) {
     advanceTurn(room);
     return;
   }
 
+  if (room.chamber.length === 0) {
+    room.round++;
+    startNewRound(room, false);
+    return;
+  }
+
   const liveLeft = room.chamber.filter((s) => s === 'live').length;
   const blankLeft = room.chamber.filter((s) => s === 'blank').length;
+  const botMaxHp = room.maxHearts || MAX_HEARTS;
 
+  // 1. Shield (الدرع)
   const shieldIdx = bot.items.indexOf('shield');
   if (shieldIdx !== -1 && !bot.hasShield) {
     bot.items.splice(shieldIdx, 1);
     bot.hasShield = true;
     bot.shieldTurns = 3;
-    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: `🛡️ ${bot.name} فعّل الدرع (3 أدوار)!`, highlight: 'safe' });
-    broadcastGameState(room, `🛡️ ${bot.name} فعّل الدرع (3 أدوار)!`, 'safe');
-    room.botTimeout = setTimeout(() => executeBotTurn(room, bot), 600);
+    const msg = `🛡️ ${bot.name} فعّل الدرع الواقي (3 أدوار)!`;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'safe' });
+    broadcastGameState(room, msg, 'safe');
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 620);
     return;
   }
 
+  // 2. Secret Pillow (الوسادة السرية — تفعيل صامت دون كشفها للاعبين)
+  const pillowIdx = bot.items.indexOf('pillow');
+  if (pillowIdx !== -1 && bot.pillowTurns <= 0 && liveLeft > 0) {
+    bot.items.splice(pillowIdx, 1);
+    bot.pillowTurns = 2;
+    broadcastGameState(room, `🛏️ ${bot.name} جهّز أداة سرية.`, 'neutral');
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 450);
+    return;
+  }
+
+  // 3a. Revive downed teammate with Paracetamol if available
   const smokeIdx = bot.items.indexOf('smoke');
-  const botMaxHp = room.maxHearts || MAX_HEARTS;
+  if (smokeIdx !== -1 && botMate && botMate.downed) {
+    bot.items.splice(smokeIdx, 1);
+    botMate.downed = false;
+    botMate.downedTurns = 0;
+    botMate.hearts = 1;
+    const msg = `💊 ${bot.name} أنعش زميله ${botMate.name} بالبراسيتول (+1 ❤️)!`;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'safe' });
+    broadcastGameState(room, msg, 'safe');
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 650);
+    return;
+  }
+
+  // 3b. Borrow once per round from teammate if bot needs smoke or saw
+  if (room.gameMode === '2v2' && !bot.borrowedThisRound && botMate && botMate.hearts > 0 && botMate.items.length > 0 && bot.items.length < MAX_SLOTS) {
+    let wantIdx = -1;
+    if (bot.hearts <= 2) wantIdx = botMate.items.indexOf('smoke');
+    if (wantIdx === -1 && (knownNextShell === 'live' || liveLeft > blankLeft) && !room.sawed) wantIdx = botMate.items.indexOf('saw');
+    if (wantIdx !== -1) {
+      const borrowedKey = botMate.items.splice(wantIdx, 1)[0];
+      bot.items.push(borrowedKey);
+      bot.borrowedThisRound = true;
+      const msg = `🤝 ${bot.name} استعار أداة من زميله ${botMate.name}!`;
+      io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'gold' });
+      broadcastGameState(room, msg, 'gold');
+      room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 620);
+      return;
+    }
+  }
+
+  // 3c. Paracetamol / Smoke (براسيتول) for self
   if (smokeIdx !== -1 && bot.hearts < botMaxHp) {
     bot.items.splice(smokeIdx, 1);
     bot.hearts = Math.min(botMaxHp, bot.hearts + 1);
-    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: `💊 ${bot.name} تناول البراسيتول واستعاد +1 قلب!`, highlight: 'gold' });
-    broadcastGameState(room, `💊 ${bot.name} تناول البراسيتول واستعاد +1 قلب!`, 'gold');
-    room.botTimeout = setTimeout(() => executeBotTurn(room, bot), 600);
+    const msg = `💊 ${bot.name} تناول البراسيتول واستعاد +1 قلب (${bot.hearts}/${botMaxHp})!`;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'gold' });
+    broadcastGameState(room, msg, 'gold');
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 620);
     return;
   }
 
+  // 4. Thief (السارق)
+  const thiefIdx = bot.items.indexOf('thief');
+  const victimsWithItems = aliveTargets.filter((p) => p.items.length > 0);
+  if (thiefIdx !== -1 && victimsWithItems.length > 0 && bot.items.length <= MAX_SLOTS - 1) {
+    bot.items.splice(thiefIdx, 1);
+    const victim = victimsWithItems[Math.floor(Math.random() * victimsWithItems.length)];
+    if (botConsumeTargetShield(room, bot, victim, 'السارق 🦝')) {
+      room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 650);
+      return;
+    }
+    const sIdx = Math.floor(Math.random() * victim.items.length);
+    const stolenKey = victim.items.splice(sIdx, 1)[0];
+    bot.items.push(stolenKey);
+    const msg = `🦝 ${bot.name} استخدم السارق وسرق أداة من ${victim.name}!`;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'danger' });
+    broadcastGameState(room, msg, 'danger');
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 650);
+    return;
+  }
+
+  // 5. Swapper (المبادل)
+  const swapperIdx = bot.items.indexOf('swapper');
+  const richerTargets = aliveTargets.filter((p) => p.items.length > bot.items.length);
+  if (swapperIdx !== -1 && richerTargets.length > 0 && bot.items.length <= 2) {
+    bot.items.splice(swapperIdx, 1);
+    const victim = richerTargets[Math.floor(Math.random() * richerTargets.length)];
+    if (botConsumeTargetShield(room, bot, victim, 'المبادل 🔄')) {
+      room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 650);
+      return;
+    }
+    const botOld = [...bot.items];
+    const vicOld = [...victim.items];
+    bot.items = vicOld.slice(0, MAX_SLOTS);
+    victim.items = botOld.slice(0, MAX_SLOTS);
+    const msg = `🔄 ${bot.name} استخدم المبادل وبدّل جميع أدواته مع ${victim.name}!`;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'danger' });
+    broadcastGameState(room, msg, 'danger');
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 650);
+    return;
+  }
+
+  // 6. Magnifying Glass (العدسة المكبرة)
+  const glassIdx = bot.items.indexOf('glass');
+  if (glassIdx !== -1 && knownNextShell === null && liveLeft > 0 && blankLeft > 0) {
+    bot.items.splice(glassIdx, 1);
+    const peeked = room.chamber[0];
+    const msg = `🔍 ${bot.name} استخدم العدسة المكبرة لفحص الطلقة...`;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'gold' });
+    broadcastGameState(room, msg, 'gold');
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, peeked), 650);
+    return;
+  }
+
+  // 7. Energy Drink (شراب الطاقة)
+  const drinkIdx = bot.items.indexOf('drink');
+  if (drinkIdx !== -1 && room.chamber.length > 1 && knownNextShell === null && liveLeft === blankLeft && Math.random() < 0.4) {
+    bot.items.splice(drinkIdx, 1);
+    const ejected = room.chamber.shift();
+    const msg = `🥤 ${bot.name} شرب الطاقة وأخرج رصاصة (${ejected === 'live' ? 'حية 🔴' : 'فارغة ⚪'}).`;
+    const hl = ejected === 'live' ? 'danger' : 'safe';
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, ejectedShell: ejected, message: msg, highlight: hl });
+    broadcastGameState(room, msg, hl);
+    if (room.chamber.length === 0) {
+      room.botTimeout = setTimeout(() => {
+        room.round++;
+        startNewRound(room, false);
+      }, 1100);
+      return;
+    }
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, null), 680);
+    return;
+  }
+
+  // 8. Flipper (القلّاب)
+  const flipperIdx = bot.items.indexOf('flipper');
+  if (flipperIdx !== -1 && room.chamber.length > 0 && (knownNextShell === 'blank' || (knownNextShell === null && Math.random() < 0.35))) {
+    bot.items.splice(flipperIdx, 1);
+    room.chamber[0] = room.chamber[0] === 'live' ? 'blank' : 'live';
+    const updatedKnown = knownNextShell !== null ? room.chamber[0] : null;
+    const msg = `🔁 ${bot.name} استخدم القلّاب وعكس الرصاصة في بيت النار!`;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'gold' });
+    broadcastGameState(room, msg, 'gold');
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, updatedKnown), 650);
+    return;
+  }
+
+  // 9. Handcuffs (القيود الحديدية)
+  const cuffsIdx = bot.items.indexOf('cuffs');
+  const cuffCandidates = aliveTargets.filter((p) => !p.cuffed);
+  if (cuffsIdx !== -1 && cuffCandidates.length > 0 && room.chamber.length > 1) {
+    bot.items.splice(cuffsIdx, 1);
+    const victim = cuffCandidates[Math.floor(Math.random() * cuffCandidates.length)];
+    if (botConsumeTargetShield(room, bot, victim, 'القيود الحديدية ⛓️')) {
+      room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 650);
+      return;
+    }
+    victim.cuffed = true;
+    const msg = `⛓️ ${bot.name} قيّد ${victim.name}! سيتخطى دوره القادم`;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'danger' });
+    broadcastGameState(room, msg, 'danger');
+    room.botTimeout = setTimeout(() => executeBotTurn(room, bot, knownNextShell), 650);
+    return;
+  }
+
+  // 10. Decide Shot (based on peeked knowledge or live/blank odds)
+  const shootOther = knownNextShell !== null
+    ? knownNextShell === 'live'
+    : liveLeft >= blankLeft;
+
+  if (!shootOther) {
+    io.to(room.code).emit('aim_updated', { shooterId: bot.id, targetId: bot.id });
+    room.botTimeout = setTimeout(() => performShot(room, bot.id, bot.id, true), 480);
+    return;
+  }
+
+  const chosen = aliveTargets[Math.floor(Math.random() * aliveTargets.length)];
+  io.to(room.code).emit('aim_updated', { shooterId: bot.id, targetId: chosen.id });
+
+  // 11. Hand Saw (المنشار) before shooting opponent
   const sawIdx = bot.items.indexOf('saw');
-  if (sawIdx !== -1 && !room.sawed && liveLeft >= blankLeft) {
+  if (sawIdx !== -1 && !room.sawed && (knownNextShell === 'live' || liveLeft > blankLeft)) {
     bot.items.splice(sawIdx, 1);
     room.sawed = true;
-    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: `🪚 ${bot.name} قص الفوهة بالمنشار (ضرر x2)!`, highlight: 'danger' });
-    broadcastGameState(room, `🪚 ${bot.name} قص الفوهة بالمنشار (ضرر x2)!`, 'danger');
-    room.botTimeout = setTimeout(() => executeBotTurn(room, bot), 600);
+    const msg = `🪚 ${bot.name} قصّ الفوهة بالمنشار نحو ${chosen.name} (ضرر x2)!`;
+    io.to(room.code).emit('action_event', { type: 'item', actorId: bot.id, message: msg, highlight: 'danger' });
+    broadcastGameState(room, msg, 'danger');
+    room.botTimeout = setTimeout(() => performShot(room, bot.id, chosen.id, false), 620);
     return;
   }
 
-  const shootSelf = liveLeft < blankLeft && room.chamber.length > 0;
-  const chosen = shootSelf ? bot : aliveTargets[Math.floor(Math.random() * aliveTargets.length)];
-  performShot(room, bot.id, chosen.id, shootSelf);
+  room.botTimeout = setTimeout(() => performShot(room, bot.id, chosen.id, false), 480);
 }
 
 io.on('connection', (socket) => {
@@ -692,6 +958,7 @@ io.on('connection', (socket) => {
     const maxPlayers = Math.min(6, Math.max(2, Number(payload.maxPlayers) || 6));
     const turnDuration = [30, 45, 60].includes(Number(payload.turnDuration)) ? Number(payload.turnDuration) : 30;
     const maxHearts = sanitizeMaxHearts(payload.maxHearts);
+    const gameMode = payload.gameMode === '2v2' ? '2v2' : 'ffa';
 
     const hostPlayer = {
       id: socket.id,
@@ -700,6 +967,10 @@ io.on('connection', (socket) => {
       name: (payload.name || payload.playerName || 'المضيف').toString().trim().slice(0, 14),
       avatar: (payload.avatar || '😎').toString().trim().slice(0, 4),
       isBot: false,
+      team: 'blue',
+      downed: false,
+      downedTurns: 0,
+      borrowedThisRound: false,
       hearts: maxHearts,
       maxHp: maxHearts,
       items: [],
@@ -729,8 +1000,9 @@ io.on('connection', (socket) => {
       hostId: socket.id,
       hostToken: playerToken,
       started: false,
-      maxPlayers,
+      maxPlayers: gameMode === '2v2' ? 4 : maxPlayers,
       maxHearts,
+      gameMode,
       turnDuration,
       timerLeft: turnDuration,
       round: 1,
@@ -816,6 +1088,10 @@ io.on('connection', (socket) => {
       name: (payload.name || payload.playerName || `لاعب ${room.players.length + 1}`).toString().trim().slice(0, 14),
       avatar: (payload.avatar || '🧑🏻').toString().trim().slice(0, 4),
       isBot: false,
+      team: assignBalancedTeam(room),
+      downed: false,
+      downedTurns: 0,
+      borrowedThisRound: false,
       hearts: room.maxHearts || MAX_HEARTS,
       maxHp: room.maxHearts || MAX_HEARTS,
       items: [],
@@ -871,6 +1147,35 @@ io.on('connection', (socket) => {
         p.maxHp = room.maxHearts;
       });
     }
+    if (payload.gameMode === '2v2' || payload.gameMode === 'ffa') {
+      room.gameMode = payload.gameMode;
+      if (room.gameMode === '2v2') {
+        room.maxPlayers = 4;
+        while (room.players.length > 4 && room.players[room.players.length - 1].isBot) {
+          room.players.pop();
+        }
+        room.players.forEach((p, idx) => {
+          p.team = idx % 2 === 0 ? 'blue' : 'red';
+        });
+      }
+    }
+    emitLobbyUpdate(room);
+  });
+
+  socket.on('switch_team', (payload = {}) => {
+    const code = normalizeCode(payload.roomId || payload.code || socket.data.roomCode);
+    const room = rooms.get(code);
+    if (!room || room.started || room.gameMode !== '2v2') return;
+    const token = payload.playerToken || socket.data.playerToken;
+    const player = room.players.find((p) => p.id === socket.id || (token && p.token && p.token === token));
+    if (!player) return;
+    const desiredTeam = player.team === 'blue' ? 'red' : 'blue';
+    const targetCount = room.players.filter((p) => p.team === desiredTeam).length;
+    if (targetCount >= 2) {
+      socket.emit('lobby_notice', { message: `الفريق ${desiredTeam === 'blue' ? 'الأزرق' : 'الأحمر'} ممتلئ (2/2)!` });
+      return;
+    }
+    player.team = desiredTeam;
     emitLobbyUpdate(room);
   });
 
@@ -939,7 +1244,20 @@ io.on('connection', (socket) => {
       room.maxHearts = Number(payload.maxHearts);
     }
 
-    if (room.players.length < 2) {
+    if (room.gameMode === '2v2') {
+      if (room.players.length !== 4) {
+        const msg = 'طور (2 ضد 2) يتطلب 4 لاعبين بالضبط! أضف بوتات لإكمال الفريقين.';
+        socket.emit('lobby_notice', { message: msg });
+        if (typeof ack === 'function') ack({ ok: false, error: msg });
+        return;
+      }
+      const blues = room.players.filter((p) => p.team === 'blue').length;
+      const reds = room.players.filter((p) => p.team === 'red').length;
+      if (blues !== 2 || reds !== 2) {
+        room.players.forEach((p, idx) => { p.team = idx % 2 === 0 ? 'blue' : 'red'; });
+      }
+      orderPlayersAlternatingTeams(room);
+    } else if (room.players.length < 2) {
       const msg = 'أضف بوتاً أو انتظر لاعباً آخر لبدء المباراة (2 على الأقل).';
       socket.emit('lobby_notice', { message: msg });
       if (typeof ack === 'function') ack({ ok: false, error: msg });
@@ -952,6 +1270,9 @@ io.on('connection', (socket) => {
     room.players.forEach((p) => {
       p.hearts = room.maxHearts || MAX_HEARTS;
       p.maxHp = room.maxHearts || MAX_HEARTS;
+      p.downed = false;
+      p.downedTurns = 0;
+      p.borrowedThisRound = false;
       p.items = [];
       p.cuffed = false;
       p.hasShield = false;
@@ -1177,7 +1498,7 @@ io.on('connection', (socket) => {
     const slotIndex = Number(payload.slotIndex);
     if (actor.items[slotIndex] !== 'thief') return;
 
-    const target = room.players.find((p) => p.id === payload.targetId && p.hearts > 0 && p.id !== actor.id);
+    const target = room.players.find((p) => p.id === payload.targetId && p.hearts > 0 && p.id !== actor.id && !isSameTeam(room, p, actor));
     if (!target) return;
 
     if (target.hasShield) {
@@ -1214,7 +1535,7 @@ io.on('connection', (socket) => {
     const selfShot = Boolean(payload.selfShot) || payload.targetId === current.id;
     const target = selfShot
       ? current
-      : room.players.find((p) => p.id === payload.targetId && p.hearts > 0);
+      : room.players.find((p) => p.id === payload.targetId && p.hearts > 0 && !isSameTeam(room, p, current));
     if (!target) return;
 
     performShot(room, current.id, target.id, selfShot);
@@ -1254,11 +1575,28 @@ io.on('connection', (socket) => {
       highlight = ejectedShell === 'live' ? 'danger' : 'safe';
     } else if (itemKey === 'smoke') {
       const rMaxHp = room.maxHearts || MAX_HEARTS;
-      if (actor.hearts >= rMaxHp) return;
-      actor.items.splice(slotIndex, 1);
-      actor.hearts = Math.min(rMaxHp, actor.hearts + 1);
-      msg = `💊 ${actor.name} تناول البراسيتول واستعاد +1 قلب.`;
-      highlight = 'gold';
+      const mate = getTeammate(room, actor);
+      if (payload.reviveTeammate && mate && mate.downed) {
+        actor.items.splice(slotIndex, 1);
+        mate.downed = false;
+        mate.downedTurns = 0;
+        mate.hearts = 1;
+        msg = `💊 ${actor.name} أنعش زميله ${mate.name} بالبراسيتول (+1 ❤️)!`;
+        highlight = 'safe';
+      } else if (mate && mate.downed && actor.hearts >= rMaxHp) {
+        actor.items.splice(slotIndex, 1);
+        mate.downed = false;
+        mate.downedTurns = 0;
+        mate.hearts = 1;
+        msg = `💊 ${actor.name} أنعش زميله ${mate.name} بالبراسيتول (+1 ❤️)!`;
+        highlight = 'safe';
+      } else {
+        if (actor.hearts >= rMaxHp) return;
+        actor.items.splice(slotIndex, 1);
+        actor.hearts = Math.min(rMaxHp, actor.hearts + 1);
+        msg = `💊 ${actor.name} تناول البراسيتول واستعاد +1 قلب.`;
+        highlight = 'gold';
+      }
     } else if (itemKey === 'flipper') {
       if (room.chamber.length === 0) return;
       actor.items.splice(slotIndex, 1);
@@ -1277,7 +1615,7 @@ io.on('connection', (socket) => {
       actor.pillowTurns = 2;
       msg = `🛏️ ${actor.name} جهّز أداة سرية.`;
     } else if (itemKey === 'cuffs') {
-      const target = room.players.find((p) => p.id === payload.targetId && p.hearts > 0 && p.id !== actor.id);
+      const target = room.players.find((p) => p.id === payload.targetId && p.hearts > 0 && p.id !== actor.id && !isSameTeam(room, p, actor));
       if (!target) return;
       actor.items.splice(slotIndex, 1);
       if (target.hasShield) {
@@ -1291,7 +1629,7 @@ io.on('connection', (socket) => {
         highlight = 'gold';
       }
     } else if (itemKey === 'swapper') {
-      const target = room.players.find((p) => p.id === payload.targetId && p.hearts > 0 && p.id !== actor.id);
+      const target = room.players.find((p) => p.id === payload.targetId && p.hearts > 0 && p.id !== actor.id && !isSameTeam(room, p, actor));
       if (!target) return;
       actor.items.splice(slotIndex, 1);
       if (target.hasShield) {
@@ -1307,7 +1645,7 @@ io.on('connection', (socket) => {
         highlight = 'gold';
       }
     } else if (itemKey === 'thief') {
-      const target = room.players.find((p) => p.id === payload.targetId && p.hearts > 0 && p.id !== actor.id);
+      const target = room.players.find((p) => p.id === payload.targetId && p.hearts > 0 && p.id !== actor.id && !isSameTeam(room, p, actor));
       if (!target) return;
       actor.items.splice(slotIndex, 1);
       if (target.hasShield) {
@@ -1349,6 +1687,37 @@ io.on('connection', (socket) => {
     }
 
     broadcastGameState(room, msg, highlight);
+  });
+
+  socket.on('borrow_item', (payload = {}) => {
+    const code = normalizeCode(payload.roomId || payload.code || socket.data.roomCode);
+    const room = rooms.get(code);
+    if (!room || !room.started || room.busy || room.gameMode !== '2v2') return;
+
+    const actor = isCurrentTurnActor(room, socket, payload);
+    if (!actor || actor.borrowedThisRound || actor.items.length >= MAX_SLOTS) return;
+
+    const mate = getTeammate(room, actor);
+    if (!mate || mate.hearts <= 0) return;
+
+    const mateSlotIdx = Number(payload.mateSlotIndex);
+    if (!Number.isInteger(mateSlotIdx) || mateSlotIdx < 0 || mateSlotIdx >= mate.items.length) return;
+
+    const borrowedKey = mate.items.splice(mateSlotIdx, 1)[0];
+    actor.items.push(borrowedKey);
+    actor.borrowedThisRound = true;
+
+    const msg = `🤝 ${actor.name} استعار أداة من زميله ${mate.name}!`;
+    room.lastDecisiveEvent = msg;
+    io.to(room.code).emit('action_event', {
+      type: 'item',
+      actorId: actor.id,
+      isOpponentItem: true,
+      ejectedShell: null,
+      message: msg,
+      highlight: 'gold'
+    });
+    broadcastGameState(room, msg, 'gold');
   });
 
   socket.on('return_to_lobby', (payload = {}, ack) => {
