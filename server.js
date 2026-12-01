@@ -29,7 +29,9 @@ const io = new Server(server, {
 });
 
 const MAX_HEARTS = 5;
-const MAX_SLOTS = 7;
+const MAX_SLOTS = 10;
+const CHAOS_HEARTS = 3;
+const CHAOS_TURN_DURATION = 12;
 const ITEM_KEYS = [
   'glass', 'saw', 'drink', 'smoke', 'cuffs',
   'thief', 'swapper', 'flipper', 'shield', 'pillow'
@@ -46,10 +48,14 @@ function sanitizeMaxHearts(val) {
   return ALLOWED_MAX_HEARTS.includes(n) ? n : MAX_HEARTS;
 }
 
-function generateStealthShells(aliveCount, round) {
-  const baseTotal = Math.min(8, Math.max(4, aliveCount + 2 + (Math.random() < 0.45 ? 1 : 0)));
+function generateStealthShells(aliveCount, round, gameMode = 'ffa') {
+  const baseTotal = gameMode === 'chaos'
+    ? Math.min(8, Math.max(5, aliveCount + 3))
+    : Math.min(8, Math.max(4, aliveCount + 2 + (Math.random() < 0.45 ? 1 : 0)));
   let liveRatio;
-  if (round === 1) {
+  if (gameMode === 'chaos') {
+    liveRatio = 0.48 + Math.random() * 0.20;
+  } else if (round === 1) {
     // Mostly blank-leaning early on, with a ~18% chance of a spicier draw so it's never predictable
     liveRatio = Math.random() < 0.18
       ? (0.48 + Math.random() * 0.08)
@@ -74,17 +80,26 @@ function generateStealthShells(aliveCount, round) {
   return { shells, liveCount, blankCount };
 }
 
-function pickWeightedItem(player, round, maxHearts) {
+function pickWeightedItem(player, round, maxHearts, gameMode = 'ffa') {
   const weights = {};
   for (const key of ITEM_KEYS) {
     weights[key] = 1.0;
   }
 
-  // Subtle Saw suppression in early rounds (never 0% deterministic, just statistically rare in R1)
-  if (round === 1) {
-    weights.saw = 0.14;
-  } else if (round === 2) {
-    weights.saw = 0.60;
+  if (gameMode === 'chaos') {
+    weights.saw = 2.2;
+    weights.thief = 2.0;
+    weights.swapper = 2.0;
+    weights.flipper = 2.0;
+    weights.cuffs = 1.8;
+    weights.drink = 1.5;
+  } else {
+    // Subtle Saw suppression in early rounds (never 0% deterministic, just statistically rare in R1)
+    if (round === 1) {
+      weights.saw = 0.14;
+    } else if (round === 2) {
+      weights.saw = 0.60;
+    }
   }
 
   // Opaque, probabilistic comeback bias when player is critically low on HP
@@ -108,10 +123,26 @@ function pickWeightedItem(player, round, maxHearts) {
   return ITEM_KEYS[Math.floor(Math.random() * ITEM_KEYS.length)];
 }
 
-function assignBalancedTeam(room) {
+function assignBalancedTeamAndSlot(room) {
+  const blueSlots = new Set(room.players.filter((p) => p.team === 'blue').map((p) => p.teamSlot));
+  const redSlots = new Set(room.players.filter((p) => p.team === 'red').map((p) => p.teamSlot));
   const blueCount = room.players.filter((p) => p.team === 'blue').length;
   const redCount = room.players.filter((p) => p.team === 'red').length;
-  return blueCount <= redCount ? 'blue' : 'red';
+  const team = blueCount <= redCount ? 'blue' : 'red';
+  const taken = team === 'blue' ? blueSlots : redSlots;
+  const teamSlot = taken.has(0) ? 1 : 0;
+  return { team, teamSlot };
+}
+
+function assignBalancedTeam(room) {
+  return assignBalancedTeamAndSlot(room).team;
+}
+
+function normalize2v2Slots(room) {
+  const blues = room.players.filter((p) => p.team === 'blue');
+  const reds = room.players.filter((p) => p.team === 'red');
+  blues.forEach((p, idx) => { p.teamSlot = idx % 2; });
+  reds.forEach((p, idx) => { p.teamSlot = idx % 2; });
 }
 
 function isSameTeam(room, p1, p2) {
@@ -187,9 +218,10 @@ function isCurrentTurnActor(room, socket, payload = {}) {
   return null;
 }
 
-function createBotEntry(room) {
+function createBotEntry(room, forcedTeam = null, forcedSlot = null) {
   const botIndex = room.players.filter((p) => p.isBot).length;
   const id = `bot_${Date.now()}_${botIndex}_${Math.floor(Math.random() * 1000)}`;
+  const assigned = assignBalancedTeamAndSlot(room);
   return {
     id,
     token: null,
@@ -204,7 +236,8 @@ function createBotEntry(room) {
     hasShield: false,
     shieldTurns: 0,
     pillowTurns: 0,
-    team: assignBalancedTeam(room),
+    team: forcedTeam || assigned.team,
+    teamSlot: typeof forcedSlot === 'number' ? forcedSlot : assigned.teamSlot,
     downed: false,
     downedTurns: 0,
     borrowedThisRound: false,
@@ -224,6 +257,7 @@ function buildLobbyPayload(room) {
     maxPlayers: room.maxPlayers,
     maxHearts: room.maxHearts || MAX_HEARTS,
     gameMode: room.gameMode || 'ffa',
+    openToGlobalFill: Boolean(room.openToGlobalFill),
     players: room.players.map((p) => ({
       id: p.id,
       token: p.token,
@@ -231,6 +265,7 @@ function buildLobbyPayload(room) {
       avatar: p.avatar,
       isBot: p.isBot,
       team: p.team || 'blue',
+      teamSlot: typeof p.teamSlot === 'number' ? p.teamSlot : 0,
       uid: p.uid || null,
       friendId: p.friendId || '',
       bio: p.bio || '',
@@ -330,7 +365,8 @@ function startNewRound(room, isFirstRound = false) {
 
   const alivePlayers = room.players.filter((p) => p.hearts > 0);
   const roomMaxHp = room.maxHearts || MAX_HEARTS;
-  const { shells, liveCount, blankCount } = generateStealthShells(alivePlayers.length, room.round);
+  const mode = room.gameMode || 'ffa';
+  const { shells, liveCount, blankCount } = generateStealthShells(alivePlayers.length, room.round, mode);
 
   room.chamber = shells;
   room.sawed = false;
@@ -339,12 +375,12 @@ function startNewRound(room, isFirstRound = false) {
     p.borrowedThisRound = false;
   });
 
-  // Naturally vary between 3 items (~72%) and 2 items (~28%) per round
-  const itemsThisRound = Math.random() < 0.72 ? 3 : 2;
+  // Chaos mode gives 4 items per round; normal modes vary between 3 (~72%) and 2 (~28%)
+  const itemsThisRound = mode === 'chaos' ? 4 : (Math.random() < 0.72 ? 3 : 2);
   alivePlayers.forEach((p) => {
     for (let k = 0; k < itemsThisRound; k++) {
       if (p.items.length < MAX_SLOTS) {
-        p.items.push(pickWeightedItem(p, room.round, roomMaxHp));
+        p.items.push(pickWeightedItem(p, room.round, roomMaxHp, mode));
       }
     }
   });
@@ -955,10 +991,12 @@ io.on('connection', (socket) => {
     }
 
     const code = requestedCode && !rooms.has(requestedCode) ? requestedCode : generateRoomCode();
-    const maxPlayers = Math.min(6, Math.max(2, Number(payload.maxPlayers) || 6));
-    const turnDuration = [30, 45, 60].includes(Number(payload.turnDuration)) ? Number(payload.turnDuration) : 30;
-    const maxHearts = sanitizeMaxHearts(payload.maxHearts);
-    const gameMode = payload.gameMode === '2v2' ? '2v2' : 'ffa';
+    const gameMode = ['2v2', 'chaos'].includes(payload.gameMode) ? payload.gameMode : 'ffa';
+    const maxPlayers = gameMode === '2v2' ? 4 : Math.min(6, Math.max(2, Number(payload.maxPlayers) || 6));
+    const turnDuration = gameMode === 'chaos'
+      ? CHAOS_TURN_DURATION
+      : ([30, 45, 60].includes(Number(payload.turnDuration)) ? Number(payload.turnDuration) : 30);
+    const maxHearts = gameMode === 'chaos' ? CHAOS_HEARTS : sanitizeMaxHearts(payload.maxHearts);
 
     const hostPlayer = {
       id: socket.id,
@@ -968,6 +1006,7 @@ io.on('connection', (socket) => {
       avatar: (payload.avatar || '😎').toString().trim().slice(0, 4),
       isBot: false,
       team: 'blue',
+      teamSlot: 0,
       downed: false,
       downedTurns: 0,
       borrowedThisRound: false,
@@ -1003,6 +1042,7 @@ io.on('connection', (socket) => {
       maxPlayers: gameMode === '2v2' ? 4 : maxPlayers,
       maxHearts,
       gameMode,
+      openToGlobalFill: Boolean(payload.openToGlobalFill),
       turnDuration,
       timerLeft: turnDuration,
       round: 1,
@@ -1088,7 +1128,7 @@ io.on('connection', (socket) => {
       name: (payload.name || payload.playerName || `لاعب ${room.players.length + 1}`).toString().trim().slice(0, 14),
       avatar: (payload.avatar || '🧑🏻').toString().trim().slice(0, 4),
       isBot: false,
-      team: assignBalancedTeam(room),
+      ...assignBalancedTeamAndSlot(room),
       downed: false,
       downedTurns: 0,
       borrowedThisRound: false,
@@ -1147,17 +1187,39 @@ io.on('connection', (socket) => {
         p.maxHp = room.maxHearts;
       });
     }
-    if (payload.gameMode === '2v2' || payload.gameMode === 'ffa') {
+    if (['2v2', 'ffa', 'chaos'].includes(payload.gameMode)) {
+      const prevMode = room.gameMode;
       room.gameMode = payload.gameMode;
       if (room.gameMode === '2v2') {
         room.maxPlayers = 4;
+        if (prevMode === 'chaos') {
+          room.maxHearts = MAX_HEARTS;
+          room.turnDuration = 30;
+          room.timerLeft = 30;
+        }
         while (room.players.length > 4 && room.players[room.players.length - 1].isBot) {
           room.players.pop();
         }
         room.players.forEach((p, idx) => {
           p.team = idx % 2 === 0 ? 'blue' : 'red';
         });
+        normalize2v2Slots(room);
+      } else if (room.gameMode === 'chaos') {
+        room.maxHearts = CHAOS_HEARTS;
+        room.turnDuration = CHAOS_TURN_DURATION;
+        room.timerLeft = CHAOS_TURN_DURATION;
+      } else if (prevMode === 'chaos') {
+        room.maxHearts = MAX_HEARTS;
+        room.turnDuration = 30;
+        room.timerLeft = 30;
       }
+      room.players.forEach((p) => {
+        p.hearts = room.maxHearts;
+        p.maxHp = room.maxHearts;
+      });
+    }
+    if (typeof payload.openToGlobalFill === 'boolean') {
+      room.openToGlobalFill = payload.openToGlobalFill;
     }
     emitLobbyUpdate(room);
   });
@@ -1176,7 +1238,200 @@ io.on('connection', (socket) => {
       return;
     }
     player.team = desiredTeam;
+    const taken = new Set(room.players.filter((p) => p.team === desiredTeam && p.id !== player.id).map((p) => p.teamSlot));
+    player.teamSlot = taken.has(0) ? 1 : 0;
     emitLobbyUpdate(room);
+  });
+
+  socket.on('select_seat', (payload = {}) => {
+    const code = normalizeCode(payload.roomId || payload.code || socket.data.roomCode);
+    const room = rooms.get(code);
+    if (!room || room.started || room.gameMode !== '2v2') return;
+    const team = payload.team === 'red' ? 'red' : 'blue';
+    const teamSlot = Number(payload.teamSlot) === 1 ? 1 : 0;
+
+    const token = payload.playerToken || socket.data.playerToken;
+    const player = room.players.find((p) => p.id === socket.id || (token && p.token && p.token === token));
+    if (!player) return;
+
+    const occupied = room.players.find((p) => p.team === team && p.teamSlot === teamSlot && p.id !== player.id);
+    if (occupied) {
+      socket.emit('lobby_notice', { message: 'هذا المقعد محجوز بالفعل!' });
+      return;
+    }
+    player.team = team;
+    player.teamSlot = teamSlot;
+    emitLobbyUpdate(room);
+  });
+
+  socket.on('fill_bots_2v2', (payload = {}) => {
+    const code = normalizeCode(payload.roomId || payload.code || socket.data.roomCode);
+    const room = rooms.get(code);
+    if (!room || room.started || !isRoomHost(room, socket, payload)) return;
+
+    const targetMax = room.gameMode === '2v2' ? 4 : room.maxPlayers;
+    if (room.gameMode === '2v2') {
+      const slots = [
+        { team: 'blue', teamSlot: 0 },
+        { team: 'blue', teamSlot: 1 },
+        { team: 'red', teamSlot: 0 },
+        { team: 'red', teamSlot: 1 }
+      ];
+      for (const s of slots) {
+        if (room.players.length >= 4) break;
+        const exists = room.players.some((p) => p.team === s.team && p.teamSlot === s.teamSlot);
+        if (!exists) {
+          room.players.push(createBotEntry(room, s.team, s.teamSlot));
+        }
+      }
+    } else {
+      while (room.players.length < targetMax) {
+        room.players.push(createBotEntry(room));
+      }
+    }
+    emitLobbyUpdate(room);
+  });
+
+  socket.on('toggle_global_fill', (payload = {}) => {
+    const code = normalizeCode(payload.roomId || payload.code || socket.data.roomCode);
+    const room = rooms.get(code);
+    if (!room || room.started || !isRoomHost(room, socket, payload)) return;
+    room.openToGlobalFill = typeof payload.enabled === 'boolean' ? payload.enabled : !room.openToGlobalFill;
+    emitLobbyUpdate(room);
+  });
+
+  socket.on('quick_match', (payload = {}) => {
+    const playerToken = payload.playerToken || socket.id;
+    socket.data.playerToken = playerToken;
+    const preferredMode = ['2v2', 'chaos', 'ffa'].includes(payload.gameMode) ? payload.gameMode : null;
+
+    // Look for an open global-fill room with available seats
+    let matchedRoom = null;
+    for (const [, r] of rooms.entries()) {
+      if (r.started) continue;
+      if (!r.openToGlobalFill) continue;
+      if (r.players.length >= r.maxPlayers) continue;
+      if (preferredMode && r.gameMode !== preferredMode) continue;
+      matchedRoom = r;
+      break;
+    }
+
+    if (matchedRoom) {
+      const alreadyIn = matchedRoom.players.find((p) => p.id === socket.id || (p.token && p.token === playerToken));
+      if (!alreadyIn) {
+        const assigned = assignBalancedTeamAndSlot(matchedRoom);
+        matchedRoom.players.push({
+          id: socket.id,
+          token: playerToken,
+          socketId: socket.id,
+          name: (payload.name || payload.playerName || `لاعب ${matchedRoom.players.length + 1}`).toString().trim().slice(0, 14),
+          avatar: (payload.avatar || '🧑🏻').toString().trim().slice(0, 4),
+          isBot: false,
+          team: assigned.team,
+          teamSlot: assigned.teamSlot,
+          downed: false,
+          downedTurns: 0,
+          borrowedThisRound: false,
+          hearts: matchedRoom.maxHearts || MAX_HEARTS,
+          maxHp: matchedRoom.maxHearts || MAX_HEARTS,
+          items: [],
+          cuffed: false,
+          hasShield: false,
+          shieldTurns: 0,
+          pillowTurns: 0,
+          uid: payload.uid || null,
+          friendId: payload.friendId || '',
+          bio: (payload.bio || '').toString().trim().slice(0, 40),
+          wins: Number(payload.wins) || 0,
+          matches: Number(payload.matches) || 0,
+          level: Math.max(1, Number(payload.level) || 1),
+          streak: Math.max(0, Number(payload.streak) || 0),
+          title: (payload.title || '').toString().trim().slice(0, 24),
+          itemsUsedInMatch: 0,
+          clutchSurvived: false,
+          weaponId: payload.weaponId || 'shotgun',
+          skinId: payload.skinId || 'classic',
+          effectId: payload.effectId || null,
+          voiceActive: false,
+          voiceMuted: false
+        });
+      }
+      socket.join(matchedRoom.code);
+      socket.data.roomCode = matchedRoom.code;
+      const res = buildLobbyPayload(matchedRoom);
+      socket.emit('room_joined', res);
+      emitLobbyUpdate(matchedRoom);
+      return;
+    }
+
+    // Otherwise create a new public global-fill room waiting for players
+    const code = generateRoomCode();
+    const gMode = preferredMode || 'ffa';
+    const mHearts = gMode === 'chaos' ? CHAOS_HEARTS : MAX_HEARTS;
+    const tDur = gMode === 'chaos' ? CHAOS_TURN_DURATION : 30;
+    const hostP = {
+      id: socket.id,
+      token: playerToken,
+      socketId: socket.id,
+      name: (payload.name || payload.playerName || 'لاعب').toString().trim().slice(0, 14),
+      avatar: (payload.avatar || '😎').toString().trim().slice(0, 4),
+      isBot: false,
+      team: 'blue',
+      teamSlot: 0,
+      downed: false,
+      downedTurns: 0,
+      borrowedThisRound: false,
+      hearts: mHearts,
+      maxHp: mHearts,
+      items: [],
+      cuffed: false,
+      hasShield: false,
+      shieldTurns: 0,
+      pillowTurns: 0,
+      uid: payload.uid || null,
+      friendId: payload.friendId || '',
+      bio: (payload.bio || '').toString().trim().slice(0, 40),
+      wins: Number(payload.wins) || 0,
+      matches: Number(payload.matches) || 0,
+      level: Math.max(1, Number(payload.level) || 1),
+      streak: Math.max(0, Number(payload.streak) || 0),
+      title: (payload.title || '').toString().trim().slice(0, 24),
+      itemsUsedInMatch: 0,
+      clutchSurvived: false,
+      weaponId: payload.weaponId || 'shotgun',
+      skinId: payload.skinId || 'classic',
+      effectId: payload.effectId || null,
+      voiceActive: false,
+      voiceMuted: false
+    };
+    const newRoom = {
+      code,
+      hostId: socket.id,
+      hostToken: playerToken,
+      started: false,
+      maxPlayers: gMode === '2v2' ? 4 : 4,
+      maxHearts: mHearts,
+      gameMode: gMode,
+      openToGlobalFill: true,
+      turnDuration: tDur,
+      timerLeft: tDur,
+      round: 1,
+      turnIndex: 0,
+      chamber: [],
+      sawed: false,
+      busy: false,
+      lastLog: 'جاري البحث عن لاعبين من حول العالم...',
+      players: [hostP],
+      timerInterval: null,
+      botTimeout: null,
+      roundRevealTimeout: null
+    };
+    rooms.set(code, newRoom);
+    socket.join(code);
+    socket.data.roomCode = code;
+    const res = buildLobbyPayload(newRoom);
+    socket.emit('room_created', res);
+    emitLobbyUpdate(newRoom);
   });
 
   socket.on('add_bot', (payload = {}) => {
@@ -1240,7 +1495,10 @@ io.on('connection', (socket) => {
     if ([30, 45, 60].includes(Number(payload.turnDuration))) {
       room.turnDuration = Number(payload.turnDuration);
     }
-    if (ALLOWED_MAX_HEARTS.includes(Number(payload.maxHearts))) {
+    if (room.gameMode === 'chaos') {
+      room.maxHearts = CHAOS_HEARTS;
+      room.turnDuration = CHAOS_TURN_DURATION;
+    } else if (ALLOWED_MAX_HEARTS.includes(Number(payload.maxHearts))) {
       room.maxHearts = Number(payload.maxHearts);
     }
 
