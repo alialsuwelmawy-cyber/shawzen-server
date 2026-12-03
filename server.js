@@ -41,6 +41,12 @@ const SKINS = ['classic', 'gold', 'crimson', 'carbon', 'sumerian', 'egyptian'];
 const BOT_NAMES = ['Bot_Alpha', 'Bot_Sniper', 'Bot_Shadow', 'Bot_Viper', 'Bot_Ghost'];
 const BOT_AVATARS = ['🤖', '🦾', '👾', '🎭', '💀'];
 const ALLOWED_MAX_HEARTS = [5, 7, 9];
+const ALLOWED_ENTRY_BETS = [0, 100, 250, 500, 1000, 2500, 5000, 10000];
+
+function sanitizeEntryBet(val) {
+  const n = Number(val);
+  return ALLOWED_ENTRY_BETS.includes(n) ? n : 100;
+}
 const SURVIVAL_ITEMS = new Set(['smoke', 'pillow', 'shield']);
 
 function sanitizeMaxHearts(val) {
@@ -256,6 +262,7 @@ function buildLobbyPayload(room) {
     turnDuration: room.turnDuration,
     maxPlayers: room.maxPlayers,
     maxHearts: room.maxHearts || MAX_HEARTS,
+    entryBet: typeof room.entryBet === 'number' ? room.entryBet : 100,
     gameMode: room.gameMode || 'ffa',
     openToGlobalFill: Boolean(room.openToGlobalFill),
     players: room.players.map((p) => ({
@@ -308,6 +315,8 @@ function broadcastGameState(room, logMsg = null, highlight = 'neutral', roundRev
         team: p.team || 'blue',
         hp: p.hearts,
         maxHp: room.maxHearts || MAX_HEARTS,
+      entryBet: typeof room.entryBet === 'number' ? room.entryBet : 100,
+      potAmount: (typeof room.entryBet === 'number' ? room.entryBet : 100) * room.players.length,
         eliminated: p.hearts <= 0 && !p.downed,
         downed: Boolean(p.downed),
         downedTurns: p.downedTurns || 0,
@@ -496,6 +505,8 @@ function advanceTurn(room) {
           winTeam: endResult.winTeam || null,
           winnerName: endResult.winnerName,
           won: isWinner,
+          entryBet: typeof room.entryBet === 'number' ? room.entryBet : 100,
+          potAmount: (typeof room.entryBet === 'number' ? room.entryBet : 100) * room.players.length,
           itemsUsed: p.itemsUsedInMatch || 0,
           clutchSurvived: Boolean(p.clutchSurvived || (isWinner && p.hearts === 1)),
           decisiveMove: room.lastDecisiveEvent || room.lastLog || '',
@@ -614,6 +625,8 @@ function performShot(room, shooterId, targetId, selfShot = false, prefixLog = ''
     type: 'shot',
     shooterId: shooter.id,
     shooterEffect: shooter.effectId || null,
+    shooterSkin: shooter.skinId || 'classic',
+    shooterWeapon: shooter.weaponId || 'shotgun',
     targetId: target.id,
     selfShot,
     shell,
@@ -997,6 +1010,7 @@ io.on('connection', (socket) => {
       ? CHAOS_TURN_DURATION
       : ([30, 45, 60].includes(Number(payload.turnDuration)) ? Number(payload.turnDuration) : 30);
     const maxHearts = gameMode === 'chaos' ? CHAOS_HEARTS : sanitizeMaxHearts(payload.maxHearts);
+    const entryBet = sanitizeEntryBet(payload.entryBet);
 
     const hostPlayer = {
       id: socket.id,
@@ -1041,6 +1055,7 @@ io.on('connection', (socket) => {
       started: false,
       maxPlayers: gameMode === '2v2' ? 4 : maxPlayers,
       maxHearts,
+      entryBet,
       gameMode,
       openToGlobalFill: Boolean(payload.openToGlobalFill),
       turnDuration,
@@ -1220,6 +1235,9 @@ io.on('connection', (socket) => {
     }
     if (typeof payload.openToGlobalFill === 'boolean') {
       room.openToGlobalFill = payload.openToGlobalFill;
+    }
+    if (ALLOWED_ENTRY_BETS.includes(Number(payload.entryBet))) {
+      room.entryBet = Number(payload.entryBet);
     }
     emitLobbyUpdate(room);
   });
